@@ -15,6 +15,6 @@ until you configure a storage. See [the main repository](https://github.com/xchg
 
 Every file here is built from [xchg-app/memory-3layer](https://github.com/xchg-app/memory-3layer)
 and overwritten on each release, so changes made here are lost. Issues and pull requests belong in
-that repository; this one only ships version 8.0.2 of the package.
+that repository; this one only ships version 8.0.3 of the package.
 
 [MIT](LICENSE)
