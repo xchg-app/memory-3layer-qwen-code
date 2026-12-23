@@ -44,6 +44,8 @@ HOST=$(hostname -s 2>/dev/null || echo unknown)
 
 MODE=full
 ALLOW_DELETES=""
+# The project whose memory may go to a shared hub for the first time in this run.
+PUBLISH=""
 # More deletions than this in one sync are held back as a likely accident.
 MAX_DELETES=${MEMORY_3LAYER_MAX_DELETES:-10}
 # A storage may refuse large files (a hub takes 1 MB a file). After a refused push, files
@@ -58,6 +60,19 @@ TICK_SECONDS=${MEMORY_3LAYER_TICK_SECONDS:-300}
 
 declare -A RULE=()
 declare -A ACCESS=()
+# WRITE[<key>]: a project's `write` lines, "<address> <level>...", one a line; set and empty
+# when it writes nowhere. A project that has it is not looked up in RULE.
+declare -A WRITE=()
+# READ[<key>]: hubs other members' memory of a project is read from, besides those it is
+# written to; "none" for nobody's.
+declare -A READ=()
+declare -A LEARNED=()
+# For the storage being synced: files laid out here at its last sync, what may go to a
+# shared hub by project, and how many files wait for that word, by project and level.
+declare -A SEEN=()
+declare -A APPROVED=()
+declare -A HELD=()
+declare -A LOCAL_RULES=()
 NET_WHY=""
 NET_REMOTE=""
 declare -A SKIPPED=()
@@ -122,6 +137,12 @@ read_conf() {
       esac
       continue
     fi
+    if [[ "$k" == read ]]; then
+      if [[ -n "$section" ]]; then READ[$section]="${READ[$section]:-}$v"$'\n'
+      else printf 'memory-3layer: read belongs in a [project] section, ignored in %s\n' "$file" >&2; fi
+      continue
+    fi
+    if [[ "$k" == write ]]; then add_write "$file" "$section" "$v"; continue; fi
     case "$k" in
       default|project|session|archive) ;;
       identity) [[ -z "$section" ]] || { printf 'memory-3layer: identity is global only, ignored in [project %s]\n' "$section" >&2; continue; } ;;
@@ -131,6 +152,31 @@ read_conf() {
   done < "$file"
 }
 
+add_write() {
+  # add_write <file> <key> <address [level...]>: one more hub for a project's memory. A
+  # project the local file has rules for takes none from routing.conf.
+  local file=$1 key=$2 addr l levels=""
+  local -a w
+  read -ra w <<< "$3"
+  addr=${w[0]:-}
+  if [[ -z "$key" ]]; then
+    printf 'memory-3layer: write belongs in a [project] section, ignored in %s\n' "$file" >&2; return 0
+  fi
+  if [[ "$file" != "$LOCAL_CONF" && -n "${LOCAL_RULES[$key]:-}" ]]; then return 0; fi
+  WRITE[$key]=${WRITE[$key]:-}
+  [[ -n "$addr" && "$addr" != none ]] || return 0
+  for l in "${w[@]:1}"; do
+    case "$l" in
+      core|tasks|archive|files|all) levels+=" $l" ;;
+      # Left out, not guessed: a wrong word must never send more than was asked for.
+      *) printf 'memory-3layer: unknown level in %s, ignored: %s (core, tasks, archive, files, all)\n' "$file" "$l" >&2 ;;
+    esac
+  done
+  [[ ${#w[@]} -gt 1 ]] || levels=" core"
+  [[ -z "$levels" ]] || WRITE[$key]+="$addr$levels"$'\n'
+  return 0
+}
+
 good_key() {
   # The same test the client applies to a project key.
   [[ "$1" =~ ^[A-Za-z0-9._/-]+$ && "$1" != _unassigned* && "$1" != /* && "$1" != */ ]] || return 1
@@ -138,8 +184,10 @@ good_key() {
 }
 
 load_conf() {
-  RULE=(); ACCESS=()
+  local id
+  RULE=(); ACCESS=(); WRITE=(); READ=(); LOCAL_RULES=()
   read_conf "$LOCAL_CONF"
+  for id in "${!RULE[@]}" "${!WRITE[@]}"; do id=${id%|*}; [[ -z "$id" ]] || LOCAL_RULES[$id]=1; done
   read_conf "$ROUTING_CONF"
 }
 
@@ -221,6 +269,75 @@ route_path() {
   route "$key" "$layer"
 }
 
+level_of() {
+  # level_of <path without the author>: sets LEVEL to the level of `write` that sends the
+  # file. CORE.log goes with the archive: its diffs hold what CORE.md no longer says.
+  case "$1" in
+    */_tasks/archive/*) LEVEL=archive ;;
+    */_tasks/*) LEVEL=tasks ;;
+    */_files/*) LEVEL=files ;;
+    */_secrets/*|*/imported/*|*/superseded/*) LEVEL=all ;;
+    */CORE.md) LEVEL=core ;;
+    */CORE.*|*/SESSION.*) LEVEL=archive ;;
+    *) LEVEL=all ;;
+  esac
+}
+
+writes() {
+  # writes <key> <address> [level]: a `write` line of the project sends that level there,
+  # or anything at all when no level is given.
+  local a levels
+  while read -r a levels; do
+    [[ "$a" == "$2" ]] || continue
+    [[ -n "${3:-}" ]] || return 0
+    case " $levels " in *" $3 "*|*" all "*) return 0 ;; esac
+  done <<< "${WRITE[$1]:-}"
+  return 1
+}
+
+goes_to() {
+  # goes_to <path without the author> <address>: the file is kept in that storage.
+  local k
+  # The other version of a disputed file belongs to this machine only: anywhere else it
+  # would open the same dispute again.
+  [[ "$1" != */superseded/conflict-* ]] || return 1
+  if [[ ${#WRITE[@]} -gt 0 && "$1" == projects/*/* ]]; then
+    k=$(path_key "$1")
+    if [[ -n "${WRITE[$k]+x}" ]]; then level_of "$1"; writes "$k" "$2" "$LEVEL"; return; fi
+  fi
+  [[ "$(route_path "$1")" == "$2" ]]
+}
+
+key_stores() {
+  # key_stores <key> [level]: every storage that keeps the project's memory, or that level
+  # of it, one a line.
+  local a levels
+  if [[ -n "${WRITE[$1]+x}" ]]; then
+    while read -r a levels; do
+      [[ -n "$a" ]] && writes "$1" "$a" "${2:-}" && printf '%s\n' "$a"
+    done <<< "${WRITE[$1]}" | awk '!seen[$0]++'
+  else
+    a=$(route "$1" session); [[ "$a" == none ]] || printf '%s\n' "$a"
+  fi
+  return 0
+}
+
+read_hubs() {
+  # read_hubs <key>: the hubs other members' memory of the project comes from, one a line:
+  # those it is written to, and its `read` lines.
+  [[ "${READ[$1]:-}" != none$'\n' ]] || return 0
+  { key_stores "$1"; printf '%s' "${READ[$1]:-}"; } | awk '$0 != "none" && !seen[$0]++'
+}
+
+only_read() {
+  # only_read <address>: a `read` line names it and nothing of this machine goes there.
+  local v found=1
+  for v in "${RULE[@]}"; do [[ "$v" != "$1" ]] || return 1; done
+  for v in "${WRITE[@]}"; do ! grep -qF -- "$1 " <<< "$v" || return 1; done
+  for v in "${READ[@]}"; do ! grep -qxF -- "$1" <<< "$v" || found=0; done
+  return $found
+}
+
 path_key() {
   # The project key of a path under projects/, as route_path reads it.
   local p=${1#projects/}
@@ -266,6 +383,11 @@ stray() {
       STRAY_OLD=$k; STRAY_ROUTE=$(route_path "projects/$STRAY_KEY/${p#projects/"$k"/}")
     fi
   fi
+  k=${STRAY_KEY:-}
+  if [[ -n "$k" && -n "${WRITE[$k]+x}" ]]; then
+    STRAY_ROUTE=$(key_stores "$k" | paste -sd' ' -); STRAY_ROUTE=${STRAY_ROUTE:-none}
+    ! writes "$k" "$2"; return
+  fi
   [[ "$STRAY_ROUTE" != "$2" ]]
 }
 
@@ -273,14 +395,19 @@ memory_keys() {
   # Keys of the projects that have memory on this machine.
   [[ -d "$DATA/projects" ]] || return 0
   find "$DATA/projects" -type f \( -name CORE.md -o -path '*/_tasks/*.md' \) ! -path '*/superseded/*' \
-    | sed -e "s#^$DATA/projects/##" -e 's#/@.*##' | grep -v '^_unassigned' | sort -u
+    | grep -F "/@$ME/" | sed -e "s#^$DATA/projects/##" -e 's#/@.*##' | grep -v '^_unassigned' | sort -u
 }
 
 unrouted() {
   # unrouted <key>: its memory goes to no storage, and nobody said so for this project:
   # the "none" comes from the general rules, as it does for every new project when the
   # default is none. A [project] section that says none is a decision and is left alone.
-  [[ "$(route "$1" session)" == none && -z "${RULE[$1|default]:-}${RULE[$1|session]:-}${RULE[$1|project]:-}${RULE[$1|archive]:-}" ]]
+  [[ -z "${WRITE[$1]+x}" && "$(route "$1" session)" == none && -z "${RULE[$1|default]:-}${RULE[$1|session]:-}${RULE[$1|project]:-}${RULE[$1|archive]:-}" ]]
+}
+
+partial() {
+  # partial <key>: it is written somewhere, and nowhere whole.
+  [[ -n "${WRITE[$1]:-}" && -z "$(key_stores "$1" all)" ]]
 }
 
 # --- memory hubs --------------------------------------------------------------
@@ -302,9 +429,92 @@ hub_local() {
 
 lose() {
   # lose <file> <path in the data dir> <whose version it is>: keeps the losing version of
-  # a conflict next to the file. With a hub it stays on this machine.
-  local l; l=$(loser_path "$2" "$3")
-  if [[ -n "$HUB_LOGIN" ]]; then at "$l"; put "$1" "$AT"; else put "$1" "$CLONE/$l"; fi
+  # a conflict next to the file, on this machine only.
+  at "$(loser_path "$2" "$3")"; put "$1" "$AT"
+}
+
+disputed() {
+  # disputed <file on disk>: another version of it waits under superseded/conflict-*. Until
+  # the agent has merged the two and deleted that copy, the file goes to no storage and
+  # none replaces it. An encrypted secret can't be merged: there the newer one wins.
+  local d
+  [[ "$1" != *.gpg ]] || return 1
+  for d in "${1%/*}"/superseded/conflict-*/; do
+    [[ -f "$d${1##*/}" ]] && return 0
+  done
+  return 1
+}
+
+dispute() {
+  # dispute <their version> <path without the author> <whose it is>: keeps it next to the
+  # file and tells the session that works on the project.
+  local f d
+  at "$2"; f=$AT
+  for d in "${f%/*}"/superseded/conflict-*/; do
+    [[ -f "$d${f##*/}" ]] && cmp -s "$1" "$d${f##*/}" && return 0
+  done
+  lose "$1" "$2" "$3"
+  notice "$2" "SYNC CONFLICT: $f was changed on another machine in the same place. Their version: $AT. Merge the two into $f now, then delete that copy; until then the file is not synced."
+  printf '%s: changed on two machines in the same place, not synced until merged: %s\n' "$ADDR" "$f" >&2
+}
+
+notice() {
+  # notice <path without the author> <text>: said once to a session on that project, after
+  # its next tool call.
+  [[ "$1" == projects/*/* ]] || return 0
+  mkdir -p "$STATE/notices"
+  printf '%s\n' "$2" >> "$STATE/notices/$(path_key "$1" | cksum | cut -d' ' -f1)"
+}
+
+is_archive() { [[ "$1" == */CORE.archive.*.md || "$1" == */SESSION.archive*.md ]]; }
+
+pusher() {
+  # The machine that made the last commit on the remote, as a directory name.
+  local h
+  h=$(git -C "$CLONE" log -1 --format=%s "origin/$BRANCH" 2>/dev/null | sed -nE 's/^sync ([A-Za-z0-9._-]+).*/\1/p')
+  printf '%s' "${h:-remote}"
+}
+
+load_approved() {
+  # What may go to this shared hub: "<key><TAB><levels>" a line. A project that is there
+  # already was approved before this list existed, or on another machine.
+  local k levels l
+  APPROVED=()
+  [[ $HUB_SHARED -eq 1 ]] || return 0
+  if [[ -f "$CLONE.published" ]]; then
+    while IFS=$'\t' read -r k levels; do APPROVED[$k]="${APPROVED[$k]:-} $levels"; done < "$CLONE.published"
+  fi
+  remote_ref || return 0
+  while IFS= read -r k; do
+    [[ -n "$k" && -z "${APPROVED[$k]:-}" ]] || continue
+    levels=all
+    if [[ -n "${WRITE[$k]+x}" ]]; then
+      levels=$(git -C "$CLONE" ls-tree -r --name-only "origin/$BRANCH" -- "projects/$k/@$HUB_LOGIN/" | while IFS= read -r l; do
+        level_of "$l"; printf '%s\n' "$LEVEL"; done | sort -u | paste -sd' ' -)
+    fi
+    approve "$k" "$levels"
+  done < <(git -C "$CLONE" ls-tree -r --name-only "origin/$BRANCH" | sed -nE "s#^projects/(.*)/@$HUB_LOGIN/.*#\1#p; s#^(identity)/@$HUB_LOGIN/.*#\1#p" | sort -u)
+  return 0
+}
+
+approve() {
+  APPROVED[$1]="${APPROVED[$1]:-} $2"
+  printf '%s\t%s\n' "$1" "$2" >> "$CLONE.published"
+}
+
+held() {
+  # held <path without the author>: it would be the first of its level that this project
+  # gives a shared hub. What entered a hub stays in its history, so the user says so first.
+  local k levels
+  [[ $HUB_SHARED -eq 1 ]] || return 1
+  if [[ "$1" == projects/*/* ]]; then k=$(path_key "$1"); level_of "$1"; else k=identity; LEVEL=all; fi
+  case " ${APPROVED[$k]:-} " in *" $LEVEL "*|*" all "*) return 1 ;; esac
+  if [[ -n "$PUBLISH" && "$PUBLISH" == "$k" ]]; then
+    levels=$(while read -r a l; do [[ "$a" != "$ADDR" ]] || printf '%s\n' "$l"; done <<< "${WRITE[$k]:-}" | paste -sd' ' -)
+    approve "$k" "${levels:-all}"
+    return 1
+  fi
+  HELD[$k$'\t'$LEVEL]=$(( ${HELD[$k$'\t'$LEVEL]:-0} + 1 ))
 }
 
 to_clone() {
@@ -371,17 +581,29 @@ learn_routes() {
   # Routing is not kept in a hub. A project this member has in a hub, and no rule for on
   # this machine, lives in that hub: the rule is written to the local file. A project
   # that already has a rule is left alone, and `sync status` shows it as kept elsewhere.
-  local d key learned=0
+  # Several hubs can hold one project, so each one found in the same run adds its line. A
+  # hub with other members gets only the levels it has: more would publish the journals.
+  local d key levels l
   [[ -n "$HUB_LOGIN" && "$ADDR" != "$(first_rule '|default')" ]] || return 0
   while IFS= read -r d; do
     key=${d#projects/}; key=${key%%/@*}
-    [[ -n "$key" && -z "${RULE[$key|default]:-}${RULE[$key|session]:-}" ]] || continue
+    [[ -n "$key" ]] || continue
+    if [[ -z "${LEARNED[$key]:-}" ]]; then
+      [[ -z "${RULE[$key|default]:-}${RULE[$key|session]:-}${WRITE[$key]+x}" ]] || continue
+    elif writes "$key" "$ADDR"; then continue
+    fi
     # Not a project moved to another key: what the hub has under the old one is a leftover.
     good_key "$key" && [[ "$(current_key "$key")" == "$key" ]] || continue
+    levels=all
+    if [[ $HUB_SHARED -eq 1 ]]; then
+      levels=$(git -C "$CLONE" ls-files "projects/$key/@$HUB_LOGIN/*" | while IFS= read -r l; do
+        level_of "$(clone_path "$l")"; [[ "$LEVEL" == all ]] || printf '%s\n' "$LEVEL"; done | sort -u | paste -sd' ' -)
+      levels=${levels:-core}
+    fi
     mkdir -p "$CONFIG_DIR"
-    printf '\n[project %s]\ndefault = %s\n' "$key" "$ADDR" >> "$LOCAL_CONF"
-    RULE[$key|default]=$ADDR; learned=1
-    say "$key: found in the hub $ADDR, kept there from now on (rule added to $LOCAL_CONF)"
+    printf '\n[project %s]\nwrite = %s %s\n' "$key" "$ADDR" "$levels" >> "$LOCAL_CONF"
+    WRITE[$key]="${WRITE[$key]:-}$ADDR $levels"$'\n'; LEARNED[$key]=1
+    say "$key: found in the hub $ADDR, kept there from now on: $levels (rule added to $LOCAL_CONF)"
   done < <(git -C "$CLONE" ls-files "projects/*/@$HUB_LOGIN/*" | sed -E "s#/@$HUB_LOGIN/.*#/@#" | sort -u)
   return 0
 }
@@ -409,6 +631,12 @@ all_stores() {
   default=$(first_rule '|default')
   [[ "$default" != none ]] && printf '%s\n' "$default"
   {
+    for id in "${!READ[@]}"; do
+      while read -r v; do [[ -z "$v" || "$v" == none || "$v" == "$default" ]] || printf '%s\n' "$v"; done <<< "${READ[$id]}"
+    done
+    for id in "${!WRITE[@]}"; do
+      while read -r v _; do [[ -z "$v" || "$v" == "$default" ]] || printf '%s\n' "$v"; done <<< "${WRITE[$id]}"
+    done
     for id in "${!RULE[@]}"; do
       v=${RULE[$id]}
       [[ "$v" == none || "$v" == "$default" ]] || printf '%s\n' "$v"
@@ -473,7 +701,7 @@ routed_files() {
     own_path "${p#"$DATA"/}"; p=$OWN
     case "$p" in ''|*.template.md|*.tmp|aliases.tsv|.*) continue ;; esac
     hub_local "$p" && continue
-    [[ "$(route_path "$p")" == "$addr" ]] && printf '%s\n' "$p"
+    goes_to "$p" "$addr" && printf '%s\n' "$p"
   done < <(find "$DATA" -type f | sort)
   return 0
 }
@@ -513,7 +741,7 @@ sealed_files() {
   local addr=$1 p
   while IFS= read -r p; do
     own_path "${p#"$DATA"/}"; p=$OWN
-    [[ "${p%/*}" == */_secrets && "$(route_path "$p")" == "$addr" ]] && printf '%s\n' "$p"
+    [[ "${p%/*}" == */_secrets ]] && goes_to "$p" "$addr" && printf '%s\n' "$p"
   done < <(find "$DATA/identity" "$DATA/projects" -type f -path '*/_secrets/*.gpg' 2>/dev/null | sort)
   return 0
 }
@@ -529,7 +757,7 @@ secret_files() {
       f=${f#"$SECRETS"/.projects/}; printf 'projects/%s/_secrets/%s.gpg\n' "${f%/*}" "${f##*/}"
     done
   } | while IFS= read -r p; do
-    [[ "$(route_path "$p")" == "$addr" ]] && printf '%s\n' "$p"
+    goes_to "$p" "$addr" && printf '%s\n' "$p"
   done
   return 0
 }
@@ -687,6 +915,8 @@ copy_out() {
     [[ -n "${LARGE[$p]:-}" ]] && { SKIPPED[$p]=1; continue; }
     at "$p"; f=$AT; c="$CLONE/$(to_clone "$p")"
     [[ -f "$c" ]] && cmp -s "$f" "$c" && continue
+    disputed "$f" && continue
+    [[ -f "$c" ]] || ! held "$p" || continue
     # What lies in _files is the user's own and can be of any size: it is held back before
     # it gets into a commit, not after the server has refused one.
     if [[ "$p" == projects/*/_files/* && $FILE_BYTES -gt 0 && $(wc -c < "$f") -gt $FILE_BYTES ]]; then
@@ -700,11 +930,14 @@ copy_out() {
       if [[ $rc -eq 1 ]]; then printf 'SECRET, stays local: %s\n' "$f"; else printf 'not checked for secrets, stays local: %s\n' "$f"; fi
       continue
     fi
-    if [[ "$first" == 1 && -f "$c" ]] && is_journal "$p"; then
-      merge_journals "$f" "$c" > "$c.merged" && mv "$c.merged" "$c"
-      continue
-    fi
-    if [[ "$first" == 1 && -f "$c" ]]; then
+    # The clone has it and this machine never laid it out from there: the first sync, or a
+    # rule added later. There is no common version to compare the two with.
+    if [[ -f "$c" && ( "$first" == 1 || ( -f "$CLONE.seen" && -z "${SEEN[$p]:-}" ) ) ]]; then
+      if is_journal "$p"; then
+        merge_journals "$f" "$c" > "$c.merged" && mv "$c.merged" "$c"; continue
+      elif [[ "$p" != *.gpg && "$p" != routing.conf ]]; then
+        dispute "$c" "$p" "$(pusher)"; continue
+      fi
       if theirs_is_newer "$f" "$c" "$(mtime "$f")" "$(mtime "$c")"; then
         lose "$f" "$p" "$HOST"
         continue
@@ -757,9 +990,10 @@ remove_deleted() {
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
     at "$p"; [[ -e "$AT" ]] && continue
+    disputed "$AT" && continue
     c=$(to_clone "$p")
     [[ -e "$CLONE/$c" ]] || continue
-    [[ "$(route_path "$p")" == "$addr" ]] || continue
+    goes_to "$p" "$addr" || continue
     gone+=("$c")
     # A closed task moved into the archive is not a loss.
     if [[ "$p" == projects/*/_tasks/* && "$p" != */_tasks/archive/* ]]; then
@@ -808,7 +1042,8 @@ write_aliases() {
   [[ -n "$HUB_LOGIN" || -f "$CLONE/.gitattributes" ]] || printf 'aliases.tsv merge=union\n' > "$CLONE/.gitattributes"
   while IFS=$'\t' read -r old new; do
     [[ -n "$new" ]] || continue
-    if [[ "$(route "$new" project)" == "$addr" ]]; then
+    [[ $HUB_SHARED -eq 0 || -n "${APPROVED[$new]:-}" ]] || continue
+    if if [[ -n "${WRITE[$new]+x}" ]]; then writes "$new" "$addr"; else [[ "$(route "$new" project)" == "$addr" ]]; fi; then
       grep -qxFe "$old"$'\t'"$new" "$CLONE/aliases.tsv" 2>/dev/null || printf '%s\t%s\n' "$old" "$new" >> "$CLONE/aliases.tsv"
     fi
   done < "$DATA/aliases.tsv"
@@ -863,12 +1098,11 @@ hold_large() {
 }
 
 resolve_conflicts() {
-  # Different parts of a file were merged by git already. For the rest the newer
-  # version keeps the name and the other is kept next to it, so nothing is lost.
-  local p from ours theirs tmp
+  # Different parts of a file were merged by git already. For the rest the storage keeps
+  # what it has, this machine keeps its own, and the agent merges the two.
+  local p d from ours theirs tmp
   tmp=$(mktemp -d)
-  from=$(g log -1 --format=%s "origin/$BRANCH" | sed -E 's/^sync //')
-  [[ -n "$from" ]] || from=remote
+  from=$(pusher)
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
     ours="$tmp/ours"; theirs="$tmp/theirs"
@@ -883,6 +1117,13 @@ resolve_conflicts() {
     elif [[ "$p" == aliases.tsv || "$p" == contacts.md ]]; then
       # Lists that members only add lines to.
       awk '!seen[$0]++' "$ours" "$theirs" > "$CLONE/$p"
+    elif is_archive "$p"; then
+      # Only appended to in practice: both sides' parts are kept.
+      g show ":1:$p" > "$tmp/base" 2>/dev/null || : > "$tmp/base"
+      git merge-file -p --union "$ours" "$tmp/base" "$theirs" > "$CLONE/$p"
+    elif [[ "$p" != *.gpg ]] && d=$(from_clone "$p") && [[ "$d" == identity/* || "$d" == projects/* ]]; then
+      dispute "$theirs" "$d" "$from"
+      cp "$theirs" "$CLONE/$p"
     elif theirs_is_newer "$ours" "$theirs" "$(g log -1 --format=%ct HEAD -- "$p")" "$(g log -1 --format=%ct "origin/$BRANCH" -- "$p")"; then
       d=$(from_clone "$p"); [[ -z "$d" ]] || lose "$ours" "$d" "$HOST"
       cp "$theirs" "$CLONE/$p"
@@ -909,7 +1150,7 @@ keep_local_write() {
   # keep_local_write <path> <its path in the clone> <commit before the merge>. Sessions keep
   # writing while a sync runs. Succeeds if the data dir has a write made after copy_out and
   # it has been kept; it reaches the storage at the next sync.
-  local p=$1 c=$2 pre=$3 f before after here merged
+  local p=$1 c=$2 pre=$3 f before after here merged base
   before=$(git -C "$CLONE" rev-parse -q --verify "$pre:$c" 2>/dev/null || true)
   after=$(git -C "$CLONE" rev-parse -q --verify "HEAD:$c" 2>/dev/null || true)
   [[ "$before" == "$after" ]] && return 0
@@ -920,15 +1161,45 @@ keep_local_write() {
     merged="$f.$$.tmp"
     merge_journals "$f" "$CLONE/$c" > "$merged" && mv -f "$merged" "$f"
   else
-    at "$(loser_path "$p" remote)"; put "$CLONE/$c" "$AT"
+    base=$(mktemp); merged="$f.$$.tmp"
+    if [[ -n "$before" ]] && git -C "$CLONE" cat-file blob "$before" > "$base" \
+       && git merge-file -p "$f" "$base" "$CLONE/$c" > "$merged" 2>/dev/null; then
+      mv -f "$merged" "$f"
+    else
+      rm -f "$merged"; dispute "$CLONE/$c" "$p" "$(pusher)"
+    fi
+    rm -f "$base"
   fi
   return 0
+}
+
+came_back() {
+  # came_back <path>: a storage new to this project here holds a file this machine does not
+  # have, though it has the project. It may be news, or deleted here long ago.
+  local k
+  [[ "$1" == projects/*/* ]] || return 0
+  k=$(path_key "$1")
+  if [[ -z "${HAD[$k]:-}" ]]; then
+    HAD[$k]=n
+    if ! printf '%s\n' "${!SEEN[@]}" | grep -qF -- "projects/$k/" && compgen -G "$DATA/projects/$k/@$ME/*" >/dev/null; then HAD[$k]=y; fi
+  fi
+  [[ "${HAD[$k]}" != y ]] || BACK[$k]+="${1#projects/"$k"/}"$'\n'
+}
+
+tell_back() {
+  local k n
+  for k in "${!BACK[@]}"; do
+    n=$(grep -c . <<< "${BACK[$k]}")
+    notice "projects/$k/CORE.md" "SYNC: the first sync of this project with $ADDR brought $n files this machine did not have: $(printf '%s' "${BACK[$k]}" | head -n 10 | paste -sd, - | sed 's/,/, /g')$([[ $n -le 10 ]] || printf ' and others'). An old copy can bring back what was deleted long ago: look at them, and delete with the user what is not wanted."
+    say "$k: $n files came from $ADDR that this machine did not have"
+  done
 }
 
 copy_in() {
   # Clone -> data dir, for files routed here. A file held back for a secret keeps its
   # local version, otherwise the older remote copy would overwrite it.
   local addr=$1 pre=$2 p c f old new
+  local -A HAD=() BACK=()
   while IFS= read -r c; do
     case "$c" in .gitattributes) continue ;; esac
     p=$(from_clone "$c")
@@ -942,9 +1213,16 @@ copy_in() {
       continue
     fi
     [[ -n "${SKIPPED[$p]:-}" ]] && continue
-    [[ "$(route_path "$p")" == "$addr" ]] || continue
+    goes_to "$p" "$addr" || continue
     at "$p"; f=$AT
     cmp -s "$CLONE/$c" "$f" 2>/dev/null && continue
+    if [[ -f "$f" ]] && disputed "$f"; then
+      # What the other side wrote since goes next to the first version, not over the file.
+      [[ -z "$pre" || "$(git -C "$CLONE" rev-parse -q --verify "$pre:$c" 2>/dev/null)" == "$(git -C "$CLONE" rev-parse -q --verify "HEAD:$c" 2>/dev/null)" ]] \
+        || dispute "$CLONE/$c" "$p" "$(pusher)"
+      continue
+    fi
+    [[ -f "$f" ]] || came_back "$p"
     if [[ -n "$pre" && -f "$f" ]]; then
       keep_local_write "$p" "$c" "$pre" && continue
     fi
@@ -956,9 +1234,10 @@ copy_in() {
       [[ -n "$p" && -z "${SKIPPED[$p]:-}" ]] || continue
       # A client before 8.0.4 takes SESSION archives out of a hub on every sync.
       [[ -n "$HUB_LOGIN" && "$p" == projects/*/SESSION.*.md ]] && continue
-      [[ "$(route_path "$p")" == "$addr" ]] && at "$p" && rm -f "$AT"
+      goes_to "$p" "$addr" && at "$p" && ! disputed "$AT" && rm -f "$AT"
     done < <(git -C "$CLONE" diff --name-only --diff-filter=D "$pre" HEAD)
   fi
+  tell_back
   return 0
 }
 
@@ -983,7 +1262,7 @@ note_arrivals() {
   while IFS=$'\t' read -r st p; do
     p=$(from_clone "$p")
     [[ "$p" == projects/*/_tasks/*.md && "$p" != */superseded/* && "$p" != *.files/* ]] || continue
-    [[ -z "${SKIPPED[$p]:-}" && "$(route_path "$p")" == "$addr" ]] || continue
+    [[ -z "${SKIPPED[$p]:-}" ]] && goes_to "$p" "$addr" || continue
     case "$p:$st" in
       */_tasks/archive/*:A) kind=closed ;;
       */_tasks/archive/*) continue ;;
@@ -999,13 +1278,142 @@ note_arrivals() {
            else printf '%s' "$FIRST_ARRIVED"; fi)
 }
 
+tell_held() {
+  # What waits for the user's word before its first push to a shared hub.
+  [[ -s "$CLONE.held" && $QUIET -eq 0 ]] || return 0
+  awk -F'\t' -v a="$ADDR" '{ if (!($1 in w)) k[++n] = $1; w[$1] = w[$1] (w[$1] == "" ? "" : ", ") $2 " " $3 }
+    END { for (i = 1; i <= n; i++) printf "%s: not sent to %s yet, files by level: %s. Its members will read it, and it stays in the history. To send: memory-3layer sync --publish %s\n", k[i], a, w[k[i]], k[i] }' "$CLONE.held"
+}
+
+# --- other members' memory -----------------------------------------------------
+# It lies next to the user's own, projects/<key>/@<person>/, as the hubs have it: laid out
+# again when it changes, removed when it is gone there, and never sent anywhere.
+
+hub_name() {
+  # hub_name <address>: a short name for a hub, for a person whose name is taken.
+  local h
+  h=$(printf '%s' "$1" | sed -E 's#^[a-zA-Z][a-zA-Z0-9+.-]*://##; s#^[^/@]*@##; s#[:/].*##; s#\..*##')
+  [[ -n "$h" ]] || h=$(basename "$1" .git)
+  printf '%s' "$h" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-'
+}
+
+load_people() {
+  # Sets PERSON[<login>] for the current hub from the book of people, and adds the hub's
+  # members the book does not have. One login in two hubs may be two people, so the second
+  # gets the hub's name added, until the user gives both rows one person.
+  local book="$DATA/people.md" p name hub login
+  local -A taken=()
+  PERSON=(); taken[$ME]=1
+  # Alone in the hub: nobody to tell apart.
+  if ! book_has_others "$CLONE/contacts.md" && ! git -C "$CLONE" ls-files 'projects/*/@*/*' | grep -vqF "/@$HUB_LOGIN/"; then return 0; fi
+  if [[ ! -f "$book" ]]; then
+    mkdir -p "$DATA"
+    {
+      printf '# People\n\nWho is who in the memory hubs: one row per account. Memory of a person lies in `projects/<key>/@<person>/`.\n'
+      printf 'The client adds rows and changes none. To say that two accounts are one person, give both rows the same `person`.\n\n'
+      printf '| person | name | hub | login |\n|---|---|---|---|\n'
+    } > "$book"
+  fi
+  while IFS=$'\t' read -r p hub login; do
+    [[ -n "$p" ]] || continue
+    taken[$p]=1
+    [[ "$hub" != "$ADDR" ]] || PERSON[$login]=$p
+  done < <(awk -F'|' '/^\|-/ { body = 1; next } body && NF >= 5 { for (i = 2; i <= 5; i++) gsub(/^[ \t]+|[ \t\r]+$/, "", $i); if ($2 != "" && $5 != "") print $2 "\t" $4 "\t" $5 }' "$book")
+  while IFS=$'\t' read -r login name; do
+    [[ -z "${PERSON[$login]:-}" && "$login" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || continue
+    if [[ "$login" == "$HUB_LOGIN" ]]; then p=$ME
+    else
+      p=$login
+      [[ -z "${taken[$p]:-}" ]] || p="$login-$(hub_name "$ADDR")"
+      [[ -z "${taken[$p]:-}" ]] || p="$login-$(store_id "$ADDR")"
+    fi
+    PERSON[$login]=$p; taken[$p]=1
+    printf '| %s | %s | %s | %s |\n' "$p" "${name:-$login}" "$ADDR" "$login" >> "$book"
+  done < <(
+    awk -F'|' '/^\|-/ { body = 1; next } body { gsub(/^[ \t]+|[ \t\r]+$/, "", $2); gsub(/^[ \t]+|[ \t\r]+$/, "", $3); if ($2 != "") print $2 "\t" $3 }' "$CLONE/contacts.md" 2>/dev/null
+    git -C "$CLONE" ls-files 'projects/*/@*/*' | sed -nE 's#^projects/([^@][^/]*/)*@([^/]+)/.*#\2#p' | sort -u)
+}
+
+others_stamp() {
+  # What the laid out copy depends on: nothing is done while it is the same.
+  { git -C "$CLONE" rev-parse -q --verify HEAD; cat "$DATA/people.md" "$LOCAL_CONF" "$ROUTING_CONF" "$DATA/aliases.tsv"; } 2>/dev/null | cksum
+}
+
+lay_others() {
+  # $CLONE.others lists what this hub gave, "<path in the data dir><TAB><path in the clone>".
+  local c rest key login tail d f o oc person
+  local -A PERSON=() KEYS=() NEW=() ELSEWHERE=()
+  [[ -n "$HUB_LOGIN" ]] || return 0
+  [[ "$(others_stamp)" != "$(cat "$CLONE.laid" 2>/dev/null)" ]] || return 0
+  load_people
+  for o in "$STORES"/*.others; do
+    [[ -f "$o" && "$o" != "$CLONE.others" ]] || continue
+    while IFS=$'\t' read -r d c; do ELSEWHERE[$d]="${o%.others}"$'\t'"$c"; done < "$o"
+  done
+  while IFS= read -r c; do
+    rest=${c#projects/}; key=${rest%%/@*}; tail=${rest#"$key"/@}; login=${tail%%/*}; tail=${tail#*/}
+    [[ "$login" != "$HUB_LOGIN" ]] || continue
+    # Another person's repository: a link in it could name any file of this machine.
+    [[ -f "$CLONE/$c" && ! -L "$CLONE/$c" ]] || continue
+    case "$tail" in _secrets/*|*.gpg|superseded/*|*/superseded/*|imported/*) continue ;; esac
+    if [[ -z "${KEYS[$key]+x}" ]]; then
+      KEYS[$key]=""
+      if good_key "$key"; then
+        o=$(current_key "$key")
+        ! read_hubs "$o" | grep -qxF -- "$ADDR" || KEYS[$key]=$o
+      fi
+    fi
+    [[ -n "${KEYS[$key]}" ]] || continue
+    person=${PERSON[$login]:-}
+    # The user's own memory under another login is not someone else's, and never replaces theirs.
+    [[ "$person" =~ ^[a-z0-9][a-z0-9._-]*$ && "$person" != "$ME" ]] || continue
+    d="projects/${KEYS[$key]}/@$person/$tail"; f="$DATA/$d"
+    NEW[$d]=$c
+    cmp -s "$CLONE/$c" "$f" && continue
+    if [[ -f "$f" && -n "${ELSEWHERE[$d]:-}" ]]; then
+      IFS=$'\t' read -r o oc <<< "${ELSEWHERE[$d]}"
+      [[ "$(git -C "$o" log -1 --format=%ct -- "$oc" 2>/dev/null || echo 0)" -le "$(git -C "$CLONE" log -1 --format=%ct -- "$c")" ]] || continue
+    fi
+    put "$CLONE/$c" "$f"
+  done < <(git -C "$CLONE" ls-files 'projects/*/@*/*')
+  if [[ -f "$CLONE.others" ]]; then
+    while IFS=$'\t' read -r d c; do
+      [[ -n "${NEW[$d]:-}" || -n "${ELSEWHERE[$d]:-}" ]] || drop_other "$d"
+    done < "$CLONE.others"
+  fi
+  for d in "${!NEW[@]}"; do printf '%s\t%s\n' "$d" "${NEW[$d]}"; done | sort > "$CLONE.others.tmp" && mv -f "$CLONE.others.tmp" "$CLONE.others"
+  others_stamp > "$CLONE.laid"
+}
+
+drop_other() {
+  # drop_other <path in the data dir>: one file of another person, and what it leaves empty.
+  [[ "$1" == projects/*/@*/* && "$1" != projects/*/@"$ME"/* ]] || return 0
+  rm -f "$DATA/$1"
+  ( cd "$DATA" && rmdir -p "${1%/*}" 2>/dev/null )
+  return 0
+}
+
+forget_hubs() {
+  # What came from a hub no rule names any more goes with it.
+  local o addr d
+  for o in "$STORES"/*.others; do
+    [[ -f "$o" ]] || continue
+    IFS=$'\t' read -r _ _ addr _ < "${o%.others}.state" 2>/dev/null || continue
+    ! all_stores | grep -qxF -- "$addr" || continue
+    while IFS=$'\t' read -r d _; do
+      cut -f1 "$STORES"/*.others | grep -xF -- "$d" | sed -n 2p | grep -q . || drop_other "$d"
+    done < "$o"
+    rm -f "$o" "${o%.others}.laid"
+  done
+}
+
 write_state() {
   # write_state <clone> <ok|fail> <detail>. Read by `status` and by the session context.
   printf '%s\t%s\t%s\t%s\n' "$2" "$(date +%s)" "$ADDR" "$3" > "$1.state"
 }
 
 sync_store() {
-  local ADDR=$1 CLONE BRANCH base pre first=0 lock SEAL_BAD=0
+  local ADDR=$1 CLONE BRANCH base pre first=0 lock SEAL_BAD=0 p
   HUB_LOGIN=""; HUB_SHARED=0
   local id; id=$(store_id "$ADDR")
   CLONE="$STORES/$id"
@@ -1073,16 +1481,36 @@ sync_store() {
     rmdir "$lock"; return 1
   fi
 
+  if only_read "$ADDR"; then
+    if [[ -z "$HUB_LOGIN" ]]; then
+      write_state "$CLONE" fail "read needs a memory hub"
+      printf '%s: not a memory hub, nothing to read\n' "$ADDR" >&2
+      rmdir "$lock"; return 1
+    fi
+    if remote_ref; then g reset -q --hard "origin/$BRANCH"; fi
+    rm -f "$CLONE.held" "$CLONE.elsewhere"
+    lay_others
+    write_state "$CLONE" ok ""
+    say "$ADDR: read"
+    rmdir "$lock"; return 0
+  fi
   base=$(cat "$CLONE.base" 2>/dev/null || true)
   [[ -n "$base" ]] || first=1
-  SKIPPED=()
+  SKIPPED=(); SEEN=(); HELD=()
+  if [[ -f "$CLONE.seen" ]]; then
+    while IFS= read -r p; do [[ -z "$p" ]] || SEEN[$p]=1; done < "$CLONE.seen"
+  fi
   contact_row
+  load_approved
   [[ -n "$base" ]] || first_arrivals
   drop_stale_journals "$ADDR"
   # Not at the first sync: the password is checked against what the storage already holds.
   [[ -z "$base" ]] || secrets_out "$ADDR"
   load_large
   copy_out "$ADDR" "$first"
+  for p in "${!HELD[@]}"; do printf '%s\t%s\n' "$p" "${HELD[$p]}"; done | sort > "$CLONE.held"
+  [[ -s "$CLONE.held" ]] || rm -f "$CLONE.held"
+  tell_held
   remove_deleted "$ADDR"
   write_aliases "$ADDR"
   commit_local
@@ -1092,6 +1520,7 @@ sync_store() {
   learn_routes
   copy_in "$ADDR" "$pre"
   note_arrivals "$ADDR" "$pre"
+  lay_others
 
   # What the server refused may be a file over its limit: those stay here, the rest goes.
   if [[ "$MODE" == full && -s "$CLONE.refused" ]] && hold_large; then rm -f "$CLONE.refused"; fi
@@ -1151,6 +1580,7 @@ cmd_sync() {
   load_conf
   mapfile -t stores < <(all_stores)
   if [[ ${#stores[@]} -eq 0 ]]; then
+    forget_hubs
     say "No storage configured. Set one with: memory-3layer sync init <address>"
     return 0
   fi
@@ -1161,6 +1591,7 @@ cmd_sync() {
   for addr in "${stores[@]:1}"; do
     sync_store "$addr" || failed=1
   done
+  forget_hubs
   if [[ $QUIET -eq 0 && ${#ARRIVED[@]} -gt 0 ]]; then
     echo "Tasks changed on another machine:"
     printf '%s\n' "${ARRIVED[@]}" | awk -F'\t' '{ printf "  %s: %s (%s)\n", $1, $2, $3 }'
@@ -1209,7 +1640,12 @@ cmd_route() {
   local key=${1:-} l
   load_conf
   printf 'identity  %s\n' "$(route - identity)"
-  if [[ -n "$key" ]]; then
+  if [[ -n "$key" && -n "${WRITE[$key]+x}" ]]; then
+    for l in core tasks archive files all; do
+      printf '%-9s %s\n' "$l" "$(key_stores "$key" "$l" | paste -sd' ' - | sed 's/^$/none/')"
+    done
+    [[ -z "${READ[$key]:-}" ]] || printf '%-9s %s\n' read "$(read_hubs "$key" | paste -sd' ' - | sed 's/^$/none/')"
+  elif [[ -n "$key" ]]; then
     for l in project session archive; do
       printf '%-9s %s\n' "$l" "$(route "$key" "$l")"
     done
@@ -1217,22 +1653,31 @@ cmd_route() {
 }
 
 cmd_members() {
-  # members <key>: who else keeps memory of this project in its hub, for the task index.
-  # First a line "#shared <address>" when the hub has other members at all, then
-  # "<login><TAB><directory>" per member that has this project. Reads the clone as it is.
-  local key=${1:-} ADDR CLONE BRANCH d login
+  # members <key>: who else's memory of this project is on this machine, for the task index.
+  # For each hub it is written to a line "#shared <address> <levels>" when the hub has
+  # other members at all, the levels empty for a hub that gets everything by a rule without
+  # them, then "<person><TAB><directory><TAB><day of the last change>" per person.
+  local key=${1:-} ADDR CLONE BRANCH d a l p
   [[ -n "$key" ]] || return 0
   load_conf
-  ADDR=$(route "$key" session); [[ "$ADDR" != none ]] || return 0
-  CLONE="$STORES/$(store_id "$ADDR")"; [[ -d "$CLONE/.git" ]] || return 0
-  BRANCH=$(git -C "$CLONE" symbolic-ref --short HEAD 2>/dev/null || echo main)
-  hub_mode 2>/dev/null && [[ -n "$HUB_LOGIN" ]] || return 0
-  book_has_others "$CLONE/contacts.md" && printf '#shared\t%s\n' "$ADDR"
-  for d in "$CLONE/projects/$key"/@*/; do
-    [[ -d "$d" ]] || continue
-    login=${d%/}; login=${login##*/@}
-    [[ "$login" == "$HUB_LOGIN" ]] || printf '%s\t%s\n' "$login" "${d%/}"
+  while IFS= read -r ADDR; do
+    CLONE="$STORES/$(store_id "$ADDR")"; [[ -d "$CLONE/.git" ]] || continue
+    BRANCH=$(git -C "$CLONE" symbolic-ref --short HEAD 2>/dev/null || echo main)
+    hub_mode 2>/dev/null && [[ -n "$HUB_LOGIN" ]] || continue
+    book_has_others "$CLONE/contacts.md" && printf '#shared\t%s\t%s\n' "$ADDR" "$(
+      while read -r a l; do [[ "$a" != "$ADDR" ]] || printf '%s\n' "$l"; done <<< "${WRITE[$key]:-}" | paste -sd' ' -)"
+  done < <(key_stores "$key")
+  for d in "$DATA/projects/$key"/@*/; do
+    d=${d%/}; p=${d##*/@}
+    [[ -d "$d" && "$p" != "$ME" ]] || continue
+    printf '%s\t%s\t%s\n' "$p" "$d" "$(
+      for a in "$STORES"/*.others; do
+        [[ -f "$a" ]] || continue
+        l=$(D="projects/$key/@$p/" awk -F'\t' 'index($1, ENVIRON["D"]) == 1 { c = $2; print substr(c, 1, length(c) - length($1) + length(ENVIRON["D"])); exit }' "$a")
+        [[ -z "$l" ]] || git -C "${a%.others}" log -1 --format=%cs -- "$l" 2>/dev/null
+      done | sort | tail -n 1)"
   done
+  return 0
 }
 
 cmd_hubs() {
@@ -1242,7 +1687,7 @@ cmd_hubs() {
   local key=${1:-} ADDR CLONE BRANCH url
   local -a list
   load_conf
-  if [[ -n "$key" ]]; then list=("$(route "$key" session)"); else mapfile -t list < <(all_stores); fi
+  if [[ -n "$key" ]]; then mapfile -t list < <(read_hubs "$key"; key_stores "$key"); mapfile -t list < <(printf '%s\n' "${list[@]}" | awk '$0 != "" && !seen[$0]++'); else mapfile -t list < <(all_stores); fi
   for ADDR in ${list[@]+"${list[@]}"}; do
     [[ "$ADDR" != none ]] || continue
     CLONE="$STORES/$(store_id "$ADDR")"; [[ -d "$CLONE/.git" ]] || continue
@@ -1270,7 +1715,7 @@ cmd_scope() {
   load_conf
   [[ "$(route - identity)" != "$addr" ]] || echo identity
   while IFS= read -r key; do
-    [[ -z "$key" || "$(route "$key" session)" != "$addr" ]] || printf '%s\n' "$key"
+    [[ -z "$key" ]] || ! key_stores "$key" | grep -qxF -- "$addr" || printf '%s\n' "$key"
   done
 }
 
@@ -1324,6 +1769,7 @@ cmd_check() {
     fi
     echo "  read: ok"
     id=$(store_id "$ADDR"); CLONE="$STORES/$id"
+    if only_read "$ADDR"; then echo "  write: not needed, it is only read"; continue; fi
     b=$(git -C "$CLONE" symbolic-ref --short HEAD 2>/dev/null)
     if [[ -z "$b" ]] || ! git -C "$CLONE" rev-parse -q --verify HEAD >/dev/null 2>&1; then
       echo "  write: not checked, no local clone yet. The first sync shows it."
@@ -1344,7 +1790,7 @@ cmd_check() {
 }
 
 cmd_status() {
-  local addr id clone st ts rest ahead moved p k ADDR CLONE BRANCH
+  local addr id clone st ts rest ahead moved above p k ADDR CLONE BRANCH
   load_conf
   mapfile -t stores < <(all_stores)
   [[ ${#stores[@]} -gt 0 ]] || { echo "No storage configured."; return 0; }
@@ -1354,7 +1800,7 @@ cmd_status() {
     if [[ -f "$clone.state" ]]; then
       IFS=$'\t' read -r st ts _ rest < "$clone.state"
     fi
-    ahead=0; moved=0; HUB_LOGIN=""
+    ahead=0; moved=0; above=0; HUB_LOGIN=""
     if [[ -d "$clone/.git" ]]; then
       ahead=$(git -C "$clone" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)
       ADDR=$addr; CLONE=$clone; BRANCH=$(git -C "$clone" symbolic-ref --short HEAD 2>/dev/null || echo main)
@@ -1363,12 +1809,17 @@ cmd_status() {
         p=$(from_clone "$p")
         # Only memory counts: a storage can hold its own README and the like.
         case "$p" in identity/*|projects/*|routing.conf) ;; *) continue ;; esac
-        ! stray "$p" "$addr" || moved=$((moved + 1))
+        if stray "$p" "$addr"; then moved=$((moved + 1))
+        elif [[ "$p" != */superseded/conflict-* ]] && ! goes_to "$p" "$addr"; then above=$((above + 1)); fi
       done < <(git -C "$clone" ls-files)
     fi
     printf '%s\n  state: %s%s%s\n  files here: %s, commits not pushed: %s\n' "$addr" "$st" "${rest:+ ($rest)}" \
       "${ts:+, $(date -d "@$ts" '+%F %T' 2>/dev/null || date -r "$ts" '+%F %T' 2>/dev/null)}" "$(routed_files "$addr" | wc -l | tr -d ' ')" "$ahead"
+    CLONE=$clone; ADDR=$addr; tell_held | sed 's/^/  /'
     [[ ! -s "$clone.large" ]] || printf '  %d files are over its size limit and stay on this machine only:\n%s\n' "$(grep -c . "$clone.large")" "$(sed 's/^/    /' "$clone.large")"
+    # Not deleted by the client: a machine that takes the whole memory from this storage
+    # would read that as a deletion and lose the files.
+    [[ $above -eq 0 ]] || printf '  %d files there are of levels this machine does not send to it. They were sent earlier or by another machine, and stay until removed by hand.\n' "$above"
     if [[ $moved -gt 0 ]]; then
       printf '  %d files here are routed elsewhere by this machine. On a new machine that usually means a missing [project] rule in %s; after a deliberate move they stay here and in history until removed by hand.\n' "$moved" "$LOCAL_CONF"
       if [[ -s "$clone.elsewhere" ]]; then
@@ -1383,16 +1834,19 @@ status_notes() {
   # What no storage's own lines can show: memory that goes nowhere, and rules for nothing.
   local k id n
   [[ -n "${MEMORY_3LAYER_SCOPE:-}" ]] && return 0
+  find "$DATA/identity" "$DATA/projects" -type f -path '*/superseded/conflict-*' ! -name '*.gpg' 2>/dev/null | sed 's/^/not merged, the file is not synced until this copy is merged and deleted: /'
   while IFS= read -r k; do
     n=$(current_key "$k")
     if [[ "$n" != "$k" ]]; then
       printf 'left over: projects/%s is memory under an old key of %s, which sessions use now. Nothing reads or syncs it; compare and remove it by hand.\n' "$k" "$n"
       continue
     fi
+    partial "$k" && printf 'not whole: no write line of [project %s] in %s says all, so another machine gets only a part of its memory.\n' "$k" "$LOCAL_CONF"
     unrouted "$k" && printf 'not synced: %s has memory and no rule, so it goes to no storage. Add [project %s] with default = <address> to %s, or default = none there to keep it on this machine.\n' "$k" "$k" "$LOCAL_CONF"
   done < <(memory_keys)
-  for id in "${!RULE[@]}"; do
+  for id in "${!RULE[@]}" "${!WRITE[@]}"; do
     k=${id%|*}; [[ -n "$k" ]] || continue
+    [[ "$id" != *"|"* || -z "${WRITE[$k]+x}" ]] || printf 'note: [project %s] has write lines, so its %s rule is not used\n' "$k" "${id#*|}"
     n=$(current_key "$k")
     if [[ "$n" != "$k" ]]; then
       printf 'note: [project %s] is a rule for an old key: the project is %s now, and the rule does not apply to it\n' "$k" "$n"
@@ -1409,6 +1863,7 @@ cmd_notes() {
   [[ -n "$key" ]] || return 0
   load_conf 2>/dev/null
   [[ -n "$(all_stores)" ]] || return 0
+  ! partial "$key" || printf 'partial\n'
   if unrouted "$key"; then
     compgen -G "$DATA/projects/$key/@$ME/*" >/dev/null && printf 'unrouted\n'
     return 0
@@ -1434,7 +1889,10 @@ case "$sub" in
         --pull) MODE=pull; NET_TIMEOUT=5 ;;
         --quiet) QUIET=1 ;;
         --allow-deletes) ALLOW_DELETES=1 ;;
-        *) echo "usage: sync [--pull] [--quiet] [--allow-deletes] | tick [seconds] | init <address> | status | check | route [key]" >&2; exit 2 ;;
+        --publish)
+          [[ -n "${2:-}" ]] || { echo "usage: sync --publish <key>, or identity" >&2; exit 2; }
+          PUBLISH=$2; shift ;;
+        *) echo "usage: sync [--pull] [--quiet] [--allow-deletes] [--publish <key>] | tick [seconds] | init <address> | status | check | route [key]" >&2; exit 2 ;;
       esac
       shift
     done
